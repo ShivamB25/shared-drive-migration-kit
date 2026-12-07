@@ -890,6 +890,17 @@ staged
 
 Read [operational learnings](docs/operational-learnings.md) before adapting the workflow to another provider. It records the package-triplet completion invariant, inventory-first planning, staged-disk sizing, Drive pacing behavior, and recovery rules without relying on this repository's private migration state.
 
+## Run the tests
+
+From the repository root, run the full local suite with [uv](https://docs.astral.sh/uv/getting-started/installation/). The Modal archive planning tests import the Modal SDK, so a bare `python3 -m unittest discover -s tests` fails if that interpreter doesn't have `modal` installed.
+
+```bash
+uv run --no-project --python 3.12 --with 'modal==1.7.0' -- \
+  python -W error::ResourceWarning -m unittest discover -s tests
+```
+
+Put `tar` and `zstd` on `PATH` to include the archive-and-restore test. The suite uses local fixtures and does not require Google or Modal login, credentials, or cloud resources. `uv` may download the interpreter or dependencies on the first run.
+
 ## Script Reference
 
 ```text
