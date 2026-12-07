@@ -47,7 +47,7 @@ def drive_request(token: str, method: str, url: str, body: dict | None = None) -
         method=method,
     )
     try:
-        with urllib.request.urlopen(request) as response:
+        with urllib.request.urlopen(request, timeout=30) as response:
             content = response.read().decode()
             return json.loads(content) if content else {}
     except urllib.error.HTTPError as exc:
@@ -55,19 +55,17 @@ def drive_request(token: str, method: str, url: str, body: dict | None = None) -
         raise RuntimeError(f"Drive API request failed: {method} {url}: HTTP {exc.code}: {detail}") from exc
 
 
-def escape_drive_query(value: str) -> str:
-    return value.replace("\\", "\\\\").replace("'", "\\'")
-
-
 def find_shared_drives(token: str, name: str) -> list[dict]:
-    params = {
-        "q": f"name = '{escape_drive_query(name)}'",
-        "pageSize": "10",
-        "fields": "drives(id,name),nextPageToken",
-    }
-    url = "https://www.googleapis.com/drive/v3/drives?" + urllib.parse.urlencode(params)
-    response = drive_request(token, "GET", url)
-    return response.get("drives", [])
+    params = {"pageSize": "100", "fields": "drives(id,name),nextPageToken"}
+    matches = []
+    while True:
+        url = "https://www.googleapis.com/drive/v3/drives?" + urllib.parse.urlencode(params)
+        response = drive_request(token, "GET", url)
+        matches.extend(drive for drive in response.get("drives", []) if drive.get("name") == name)
+        page_token = response.get("nextPageToken")
+        if len(matches) > 1 or not page_token:
+            return matches
+        params["pageToken"] = page_token
 
 
 def create_shared_drive(token: str, name: str, request_id: str) -> dict:
@@ -128,13 +126,15 @@ def main() -> int:
 
     if not args.apply:
         print("dry run only. Re-run with --apply or APPLY=1 to create/find the shared drive.")
-        print("If gcloud tokens do not have Drive scope, run: gcloud auth login --enable-gdrive-access --force")
+        print("Use a Drive-scoped login for the intended Workspace operator.")
         return 0
 
     token = access_token()
 
     if not args.allow_duplicate:
         matches = find_shared_drives(token, args.name)
+        if len(matches) > 1:
+            raise SystemExit(f"multiple visible Shared Drives named {args.name!r}; set SHARED_DRIVE_ID explicitly.")
         if matches:
             drive = matches[0]
             print("found existing shared drive:")

@@ -67,27 +67,39 @@ def main() -> int:
     if not manifest.exists():
         raise SystemExit(f"missing manifest: {manifest}. Run scripts/generate_rclone_config.py first.")
 
-    rows = read_manifest(manifest)
+    sources = []
+    seen_remotes: set[str] = set()
+    for row in read_manifest(manifest):
+        remote = row["remote"]
+        remote_identity = remote.casefold()
+        if remote_identity in seen_remotes or any(c in remote for c in "/\\[]\r\n"):
+            raise SystemExit(f"duplicate or unsafe remote name: {remote!r}")
+        seen_remotes.add(remote_identity)
+        source_key = Path(row["key_file"]).expanduser()
+        if not source_key.is_file():
+            raise SystemExit(f"missing key file for {remote}: {source_key}")
+        email = client_email(source_key)
+        if row.get("email") and row["email"].casefold() != email.casefold():
+            raise SystemExit(f"manifest email does not match the key for {remote}")
+        sources.append((remote, source_key, email))
+
+    os.umask(0o077)
     out = Path(args.out)
     keys_dir = out / "service-accounts"
-    if out.exists():
-        shutil.rmtree(out)
-    keys_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        out.mkdir(mode=0o700, parents=True)
+    except FileExistsError:
+        raise SystemExit(f"bundle output already exists: {out}; choose a new --out directory.") from None
+    keys_dir.mkdir(mode=0o700)
 
     mount_path = args.mount_path.rstrip("/")
     rclone_lines: list[str] = []
     bundle_rows: list[dict[str, str]] = []
     group_rows: list[dict[str, str]] = []
 
-    for index, row in enumerate(rows):
-        remote = row["remote"]
-        source_key = Path(row["key_file"]).expanduser()
-        if not source_key.exists():
-            raise SystemExit(f"missing key file for {remote}: {source_key}")
-
-        email = row.get("email") or client_email(source_key)
+    for index, (remote, source_key, email) in enumerate(sources):
         bundle_key = keys_dir / f"{remote}.json"
-        shutil.copy2(source_key, bundle_key)
+        shutil.copyfile(source_key, bundle_key)
         bundle_key.chmod(0o600)
 
         modal_key_path = f"{mount_path}/service-accounts/{bundle_key.name}"
@@ -144,12 +156,12 @@ def main() -> int:
         "root_folder_id": args.root_folder_id,
         "worker_count": args.worker_count,
         "remote_group_size": args.remote_group_size,
-        "remote_count": len(rows),
+        "remote_count": len(sources),
     }
     (out / "bundle.json").write_text(json.dumps(metadata, indent=2, sort_keys=True) + "\n")
 
     print(f"wrote Modal rclone bundle: {out}")
-    print(f"remotes: {len(rows)}")
+    print(f"remotes: {len(sources)}")
     print(f"worker count: {args.worker_count}")
     print(f"remote group size: {args.remote_group_size}")
     return 0

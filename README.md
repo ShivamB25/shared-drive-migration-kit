@@ -14,6 +14,8 @@ The source side is intentionally adapter-shaped. A source adapter can upload fro
 
 For the deeper operator/agent runbook, see [AGENTS.md](AGENTS.md).
 
+**Already have AutoRclone or other service-account JSON keys?** [Import those keys](#reuse-existing-service-account-keys) rather than bootstrapping new ones. If you only have a Cloud project or service-account emails, start with [project discovery](#2-create-or-select-a-gcp-project).
+
 ## Proven Setup
 
 This workflow has been tested end-to-end in a private Google Workspace. Real project IDs, group emails, shared-drive IDs, local paths, and credential paths are intentionally omitted from this public guide.
@@ -121,19 +123,15 @@ On macOS, the scripts are written to work with the default older Bash where poss
 
 ## Permissions Needed
 
-The operator should be able to:
+These are separate permissions. The identities may belong to different Google accounts:
 
-- create or manage a Google Cloud project
-- enable APIs in that project
-- create service accounts and service-account keys
-- create/manage a Google Group, or have the group created manually
-- add the Google Group to the destination shared drive
+| Identity | Used for | Needs |
+| --- | --- | --- |
+| Cloud operator | Selecting the key-owning project, inspecting IAM, provisioning accounts and keys | Project visibility, plus IAM and API-enablement permissions for the operations you run |
+| Workspace operator | Managing group membership and granting Shared Drive access | Permission to manage the selected group and Shared Drive; a Drive-scoped login for the Drive API scripts |
+| Service accounts | rclone listings and uploads | A valid JSON key and the required access to the destination, typically through the group |
 
-If the operator can manage Google Group memberships, this repo can add all service-account emails to the group with CLI.
-
-If the operator can manage the shared drive, this repo can grant the group shared-drive access with CLI.
-
-Google Cloud CLI does not expose a first-class `gcloud drive shared-drives ...` command group. Shared-drive automation in this repo uses the active gcloud OAuth token with the Google Drive API. From the operator's point of view it is still CLI-driven.
+The Cloud operator does not gain Drive access by managing IAM. The Workspace operator does not gain access to a Cloud project by managing its group. Google Cloud CLI provides the Cloud Identity group commands; the Drive scripts use the Google Drive API, not a `gcloud drive` command. Modal has a separate login for its source and credential volumes.
 
 ## Google Limits That Matter
 
@@ -160,168 +158,111 @@ Primary references:
 - https://developers.google.com/workspace/drive/api/guides/limits
 - https://docs.cloud.google.com/iam/docs/service-accounts-create
 
+## Reuse Existing Service-Account Keys
+
+Run from the repository root. Point at a private folder containing one downloaded JSON key per service account. No IAM changes, Google login, or changes to the default `gcloud` configuration are needed to generate local files.
+
+```bash
+keys_dir="/absolute/path/to/service-account-jsons"
+drive_id="your-shared-drive-id"
+root_folder_id="" # Or the ID of a folder inside this Shared Drive.
+group_email="migration-uploaders@example.com"
+
+umask 077
+mkdir -p generated
+work_dir="$(mktemp -d "$PWD/generated/imported-rclone.XXXXXX")"
+scripts/generate_rclone_config.py \
+  --keys-dir "$keys_dir" \
+  --shared-drive-id "$drive_id" \
+  --root-folder-id "$root_folder_id" \
+  --out "$work_dir/rclone.conf"
+rclone --config "$work_dir/rclone.conf" listremotes
+```
+
+`--keys-dir` imports top-level `*.json` files even if the default inventory exists. Use `--inventory-file` instead for an explicit inventory CSV with a `key_file` column. Without either flag, the CLI uses the configured inventory when present, otherwise `KEY_DIR`. Missing keys, duplicate service-account identities, and invalid JSON fail before replacing the config. `listremotes` checks only the config.
+
+An active IAM key is not proof of Drive access. The key-owning project needs the Drive API; the accounts also need membership on the target Shared Drive. If they aren't members already, use the Workspace operator from [Login](#1-login) and the **new manifest**, not an older project's inventory:
+
+```bash
+# Preview exactly which accounts would be added. No Google API call.
+GROUP_EMAIL="$group_email" INVENTORY_FILE="$work_dir/rclone.manifest.csv" \
+  APPLY=0 scripts/add_service_accounts_to_group.sh
+
+# First make a small, approved membership change before adding the full set.
+CLOUDSDK_CORE_ACCOUNT="$workspace_operator" GROUP_EMAIL="$group_email" \
+  INVENTORY_FILE="$work_dir/rclone.manifest.csv" LIMIT=1 APPLY=1 \
+  scripts/add_service_accounts_to_group.sh
+```
+
+After checking the first account, use `LIMIT=0` for the full set. If CLI membership is blocked, `scripts/generate_workspace_group_artifacts.py --inventory-file "$work_dir/rclone.manifest.csv" --group-email "$group_email" --out-dir "$work_dir/workspace-group"` writes lists for manual entry. Then [grant the group access](#8-add-group-to-shared-drive), explicitly using `--shared-drive-id "$drive_id" --email "$group_email"` for this run.
+
+For a personal Google Group, use the Google Groups UI for membership changes and [compare a members export offline](#verify-group-membership-from-a-csv-export). Enabling Cloud Identity does not make a personal group accessible to `gcloud`.
+
+Check listing access against only the imported remotes. Set `REMOTE_LIMIT=0` after the first passes:
+
+```bash
+RCLONE_CONFIG_OUT="$work_dir/rclone.conf" LOG_FILE="$work_dir/validate.log" \
+  REMOTE_LIMIT=1 scripts/validate_rclone_remotes.sh
+```
+
+For Modal, continue to [stage the credentials](#stage-credentials-in-modal). A read-only listing is not an upload test.
+
 ## Setup From Scratch
-
-### 0. Agent-Friendly Naming And Bootstrap
-
-For future automated runs, the human should first authenticate locally:
-
-```bash
-gcloud auth login --enable-gdrive-access --force
-gcloud auth list
-gcloud organizations list
-gcloud billing accounts list
-```
-
-After that, a coding agent can infer most safe defaults from the active account and organization list. The only values it normally still needs from the human are:
-
-- the destination `SHARED_DRIVE_ID`, or approval to create a new shared drive
-- the source adapter path, `SOURCE_PATH`
-- whether billing may be linked if organization policy blocks unbilled API enablement
-
-Suggested discovery commands:
-
-```bash
-ACTIVE_ACCOUNT="$(gcloud auth list --filter=status:ACTIVE --format='value(account)' | head -n 1)"
-ACCOUNT_DOMAIN="${ACTIVE_ACCOUNT#*@}"
-gcloud organizations list --format='table(displayName,name,domain,directoryCustomerId)'
-```
-
-Pick the Workspace domain this way:
-
-1. If `gcloud organizations list` shows exactly one organization domain, use that.
-2. If one organization domain matches `ACCOUNT_DOMAIN`, use that.
-3. If there are multiple plausible domains, ask the human to choose.
-
-Suggested names:
-
-```bash
-WORKSPACE_DOMAIN="example.com"
-DOMAIN_SLUG="$(printf '%s' "$WORKSPACE_DOMAIN" | tr '[:upper:]' '[:lower:]' | tr '._' '--' | tr -cd 'a-z0-9-' | cut -c1-16)"
-RAND="$(LC_ALL=C tr -dc 'a-z0-9' < /dev/urandom | head -c 5)"
-
-GOOGLE_CLOUD_PROJECT="sdmig-${DOMAIN_SLUG}-${RAND}"
-GROUP_EMAIL="drive-migration-uploaders@${WORKSPACE_DOMAIN}"
-GROUP_DISPLAY_NAME="Drive Migration Uploaders"
-SHARED_DRIVE_NAME="Shared Drive Migration Target"
-SA_PREFIX="drive-migrate"
-RCLONE_REMOTE_PREFIX="gdrive-sa"
-```
-
-Why these names:
-
-- `sdmig-...` keeps the project ID short enough for Google Cloud's 30-character project ID limit.
-- `drive-migration-uploaders@...` describes the group purpose and is reusable for one shared-drive migration target.
-- `Shared Drive Migration Target` is explicit enough for a new destination shared drive; teams should rename it to match their project or dataset.
-- `drive-migrate-001` through `drive-migrate-100` stay under the service-account ID length limit.
-- `gdrive-sa001:` through `gdrive-sa100:` are short rclone remote names.
-
-Suggested `.env` update flow for an agent:
-
-```bash
-cp -n .env.example .env
-
-python3 - <<'PY'
-from pathlib import Path
-
-updates = {
-    "GOOGLE_CLOUD_PROJECT": "sdmig-example-abc12",
-    "SA_PREFIX": "drive-migrate",
-    "SA_COUNT": "100",
-    "SHARED_DRIVE_ID": "0Axxxxxxxxxxxxxxxx",
-    "SHARED_DRIVE_NAME": "Shared Drive Migration Target",
-    "GROUP_EMAIL": "drive-migration-uploaders@example.com",
-    "GROUP_DISPLAY_NAME": "Drive Migration Uploaders",
-    "SOURCE_PATH": "/path/to/source-export",
-    "RCLONE_REMOTE_PREFIX": "gdrive-sa",
-}
-
-path = Path(".env")
-lines = path.read_text().splitlines()
-out = []
-for line in lines:
-    if "=" not in line or line.lstrip().startswith("#"):
-        out.append(line)
-        continue
-    key = line.split("=", 1)[0]
-    if key in updates:
-        out.append(f'{key}="{updates[key]}"')
-    else:
-        out.append(line)
-path.write_text("\n".join(out) + "\n")
-PY
-```
-
-Replace the example values before running that snippet. Do not write tokens, service-account JSON contents, or private keys into `.env`.
 
 ### 1. Login
 
-Login with Drive scope:
+Sign in to the account that can see the Cloud project and, if needed, a separate Workspace account that can manage the group and drive. `--no-activate` avoids changing your default `gcloud` account. Pick the same email in the browser as on the command line.
 
 ```bash
-gcloud auth login --enable-gdrive-access --force
+cloud_operator="cloud-operator@example.com"
+workspace_operator="workspace-operator@example.com"
+
+gcloud auth login "$cloud_operator" --no-activate
+gcloud auth login "$workspace_operator" --no-activate --enable-gdrive-access --force
 gcloud auth list
-gcloud auth print-access-token
 ```
 
-Do not paste access tokens into chat, commits, logs, or docs.
-
-Set the active account if needed:
-
-```bash
-gcloud config set account you@example.com
-```
+The second login requests Drive scope for the Drive API scripts; skip it if an authorized operator will handle the Shared Drive in the UI. The examples use `CLOUDSDK_CORE_ACCOUNT` on individual script invocations and `--account` on direct `gcloud` commands. Neither changes the global project or active account. For a completely separate login session, use a fresh private `CLOUDSDK_CONFIG` directory in a separate shell, then remove that directory after the job. Don't display or paste access tokens.
 
 ### 2. Create Or Select A GCP Project
 
-Preferred: create a dedicated unbilled migration project.
-
-Find organization and billing context:
+List projects visible to the Cloud operator. Match the exact project ID and account, not just a similarly named project or the project in the default config.
 
 ```bash
-gcloud organizations list
-gcloud billing accounts list
+gcloud projects list --account "$cloud_operator" \
+  --format='table(projectId,name,lifecycleState)'
+
+project_id="your-project-id"
+gcloud projects describe "$project_id" --account "$cloud_operator"
+gcloud iam service-accounts list --project "$project_id" --account "$cloud_operator"
 ```
 
-Create a project:
+If you're provisioning new accounts, prefer a dedicated migration project. Create it only after confirming the intended organization (or omit `--organization` for a standalone project if allowed):
 
 ```bash
-PROJECT_ID="shared-drive-mig-$(LC_ALL=C tr -dc 'a-z0-9' < /dev/urandom | head -c 5)"
-ORG_ID="1234567890"
-
-gcloud projects create "$PROJECT_ID" \
-  --organization="$ORG_ID" \
-  --name="Shared Drive Migration" \
-  --set-as-default
-```
-
-Check billing is not linked:
-
-```bash
-gcloud billing projects describe "$PROJECT_ID" \
+project_id="sdmig-example-unique"
+org_id="1234567890"
+gcloud projects create "$project_id" --account "$cloud_operator" \
+  --organization="$org_id" --name="Shared Drive Migration"
+gcloud billing projects describe "$project_id" --account "$cloud_operator" \
   --format='json(projectId,billingEnabled,billingAccountName)'
 ```
 
-Enable required APIs:
+The bootstrap enables its Cloud APIs in the explicit project on apply. An existing key project needs `drive.googleapis.com` to use those keys with Drive. Cloud Identity group operations may also require `cloudidentity.googleapis.com` in the appropriate API consumer project. For example, enable it explicitly if authorized:
 
 ```bash
-gcloud services enable \
-  serviceusage.googleapis.com \
-  iam.googleapis.com \
-  cloudresourcemanager.googleapis.com \
-  drive.googleapis.com \
-  cloudidentity.googleapis.com \
-  --project "$PROJECT_ID"
+gcloud services enable cloudidentity.googleapis.com \
+  --project "$project_id" --account "$cloud_operator"
 ```
 
-If an organization policy blocks API enablement without billing, stop and decide whether linking billing is acceptable. Do not link billing accidentally.
+If APIs or key creation are restricted, ask the project or organization administrator. Don't attach billing, relax org policy, or bypass Workspace controls to get around an error.
 
 ### 3. Configure `.env`
 
 Copy the template:
 
 ```bash
-cp .env.example .env
+test -e .env || cp .env.example .env
 ```
 
 Fill these values:
@@ -343,23 +284,23 @@ APPLY="0"
 ### 4. Preflight
 
 ```bash
-scripts/preflight.sh
+CLOUDSDK_CORE_ACCOUNT="$cloud_operator" scripts/preflight.sh
 ```
 
-This checks local tools, active gcloud account, project, and shared-drive config.
+This checks local tools, the selected gcloud identity and its access to the explicit `GOOGLE_CLOUD_PROJECT`, and the configured Shared Drive ID. It does not check whether a service account can list that drive.
 
 ### 5. Create Service Accounts And Keys
 
 Dry-run first:
 
 ```bash
-scripts/bootstrap_gcp_service_accounts.sh
+APPLY=0 scripts/bootstrap_gcp_service_accounts.sh
 ```
 
 Apply:
 
 ```bash
-APPLY=1 scripts/bootstrap_gcp_service_accounts.sh
+CLOUDSDK_CORE_ACCOUNT="$cloud_operator" APPLY=1 scripts/bootstrap_gcp_service_accounts.sh
 ```
 
 Outputs:
@@ -371,7 +312,7 @@ secrets/service-accounts/drive-migrate-002.json
 generated/service_accounts.csv
 ```
 
-The script is rerunnable. It skips existing service accounts and existing key files. It also retries common Google IAM propagation delays and service-account creation rate limits.
+Preview does not call Google or change existing local files. Apply uses `GOOGLE_CLOUD_PROJECT` without switching your default configuration. Keep the same `KEY_DIR` when resuming: existing local keys are checked against IAM, and the script refuses to issue another key when IAM already has a user-managed key but no matching private file is available. The inventory is published only after the requested range succeeds. Don't run concurrent bootstraps against the same accounts.
 
 Keep `secrets/` private. These JSON files are credentials.
 
@@ -392,15 +333,15 @@ GROUP_EMAIL="migration-uploaders@example.com"
 If your active gcloud user can create Cloud Identity groups, create it with CLI:
 
 ```bash
-scripts/create_google_group.sh
-APPLY=1 scripts/create_google_group.sh
+CLOUDSDK_CORE_ACCOUNT="$workspace_operator" APPLY=0 scripts/create_google_group.sh
+CLOUDSDK_CORE_ACCOUNT="$workspace_operator" APPLY=1 scripts/create_google_group.sh
 ```
 
 By default, the script derives the organization domain from `GROUP_EMAIL`. You can override the domain or use a customer ID:
 
 ```bash
-GROUP_ORGANIZATION="example.com" APPLY=1 scripts/create_google_group.sh
-GROUP_CUSTOMER="C012abcde" APPLY=1 scripts/create_google_group.sh
+CLOUDSDK_CORE_ACCOUNT="$workspace_operator" GROUP_ORGANIZATION="example.com" APPLY=1 scripts/create_google_group.sh
+CLOUDSDK_CORE_ACCOUNT="$workspace_operator" GROUP_CUSTOMER="C012abcde" APPLY=1 scripts/create_google_group.sh
 ```
 
 Manual group creation is still fine when Workspace policy or permissions block CLI creation.
@@ -426,19 +367,22 @@ Each `batch-*.csv` contains up to 10 comma-separated service-account emails for 
 
 ### 7. Add Service Accounts To The Google Group
 
-Preferred CLI path, if your active gcloud user can manage the group:
+Use the Workspace operator. The input can be the bootstrap inventory (`INVENTORY_FILE`) or a generated rclone manifest. Preview first, then apply a small batch:
+
+The [Cloud Identity Groups API](https://docs.cloud.google.com/identity/docs/groups) works only with Google Groups for Business. For a personal group, use the manual workflow below. A project owner or service-account key does not confer permission to read or manage a group in either case.
 
 ```bash
-scripts/add_service_accounts_to_group.sh
+APPLY=0 scripts/add_service_accounts_to_group.sh
 ```
 
-Test only a few first:
+Test only a few first, then add the rest:
 
 ```bash
-LIMIT=5 scripts/add_service_accounts_to_group.sh
+CLOUDSDK_CORE_ACCOUNT="$workspace_operator" LIMIT=5 APPLY=1 scripts/add_service_accounts_to_group.sh
+CLOUDSDK_CORE_ACCOUNT="$workspace_operator" LIMIT=0 APPLY=1 scripts/add_service_accounts_to_group.sh
 ```
 
-The command treats existing members as non-fatal. In the confirmed setup:
+The script treats existing membership as non-fatal and reports other failures. [Workspace external-member policy](https://knowledge.workspace.google.com/admin/groups/set-organization-wide-policies-for-using-groups#external) can block service accounts even when the operator can manage the group. Check the policy and the selected group rather than granting more Cloud IAM roles. In a confirmed run:
 
 ```text
 processed: 100
@@ -455,27 +399,45 @@ Manual fallback:
 4. Paste it into the add-member UI.
 5. Repeat through the last batch file.
 
+#### Verify group membership from a CSV export
+
+Use this for personal groups or whenever a Workspace roster is unavailable through the API. In the exact group you want to check, go to **Members → Export list**. [Google requires permission to manage members and view their email addresses](https://support.google.com/groups/answer/9903060). Keep the exported roster private.
+
+Compare the export against a bootstrap inventory or the rclone manifest for the key set you actually intend to use:
+
+```bash
+scripts/compare_google_group_members.py \
+  --inventory-file generated/rclone.manifest.csv \
+  --members-csv "/path/to/exported-group-members.csv"
+```
+
+If you only have JSON keys, use `--keys-dir "/path/to/service-account-jsons"` **instead of** `--inventory-file`. For a localized header, pass `--members-email-column "Exact header text"`.
+
+The comparison is local and case-insensitive. Use one key file or inventory row per expected service account; duplicate expected emails are rejected rather than silently reducing the count. The report prints missing expected addresses and only counts other members. Exit status `0` means every expected address is listed, `1` means at least one is missing, and `2` means the comparison could not run. Do not use `generated/workspace_group_members.csv` as a roster: it is a list of intended additions, not evidence that any accounts were added.
+
+The result reflects the selected group's exported snapshot, not live or nested membership, group roles, or Shared Drive access. Verify the export came from the right group, and use `scripts/validate_rclone_remotes.sh` separately to check Drive listing access.
+
 ### 8. Add Group To Shared Drive
 
 If you already have a shared drive, set `SHARED_DRIVE_ID` in `.env`.
 
-If your active gcloud user can create shared drives, create or find one from CLI:
+If the Workspace operator can create Shared Drives, use the CLI to find a single visible name match or create a new drive:
 
 ```bash
-scripts/create_shared_drive.py
-APPLY=1 WRITE_ENV=1 scripts/create_shared_drive.py
+CLOUDSDK_CORE_ACCOUNT="$workspace_operator" APPLY=0 scripts/create_shared_drive.py
+CLOUDSDK_CORE_ACCOUNT="$workspace_operator" APPLY=1 WRITE_ENV=1 scripts/create_shared_drive.py
 ```
 
-This writes the created/found ID back to `.env`.
+`WRITE_ENV=1` writes the selected ID back to `.env`. If several drives share the name, the CLI stops without creating a drive or writing `.env`; set `SHARED_DRIVE_ID` directly instead.
 
-Then grant the group access. Preferred CLI path, if your active gcloud user can manage the shared drive:
+Then grant the group access as an operator who can manage the selected Shared Drive:
 
 ```bash
-scripts/grant_shared_drive_access.py
-APPLY=1 scripts/grant_shared_drive_access.py
+APPLY=0 scripts/grant_shared_drive_access.py
+CLOUDSDK_CORE_ACCOUNT="$workspace_operator" APPLY=1 scripts/grant_shared_drive_access.py
 ```
 
-Default role is `fileOrganizer`, which maps to Content manager.
+Default role is `fileOrganizer` (Content manager). The script checks that the ID is a Shared Drive and reads existing access before creating a grant. The same role is a no-op. A different existing role is reported without changing it; review the intended role in Drive.
 
 Manual fallback:
 
@@ -573,15 +535,17 @@ find secrets/service-accounts -name '*.json' | wc -l
 jq -r '.client_email' secrets/service-accounts/drive-migrate-001.json
 ```
 
-Recreate a bad key:
+If a key is lost or malformed, first check the correct account and its user-managed key metadata. [Google only returns private key material at creation](https://cloud.google.com/iam/docs/keys-create-delete). Listing a key does not let you download it again. Restore a trusted local copy or explicitly rotate the key; don't overwrite the only known copy or blindly retry creation after a failed response. Verify the replacement with rclone before retiring a key that a live job still uses.
+
+Read IAM metadata without printing a token or private key:
 
 ```bash
-rm -f secrets/service-accounts/drive-migrate-001.json
-gcloud iam service-accounts keys create secrets/service-accounts/drive-migrate-001.json \
-  --iam-account "drive-migrate-001@$GOOGLE_CLOUD_PROJECT.iam.gserviceaccount.com" \
-  --project "$GOOGLE_CLOUD_PROJECT"
-chmod 600 secrets/service-accounts/drive-migrate-001.json
+service_account="drive-migrate-001@your-project-id.iam.gserviceaccount.com"
+gcloud iam service-accounts keys list --project "$project_id" \
+  --account "$cloud_operator" --iam-account "$service_account" --managed-by user
 ```
+
+No user-managed keys means there is nothing to recover for that account. If a key exists but the JSON is lost, IAM can show its ID, validity, and status, not its private key. Decide explicitly whether to issue and test a replacement; don't disable the old key until its consumers have moved.
 
 ## Upload Workflow
 
@@ -675,12 +639,34 @@ MODAL_UNIT_DEPTH="1"
 MODAL_DEST_PREFIX="source-volume-name"
 ```
 
-Generate and upload the private Modal rclone bundle:
+### Stage credentials in Modal
+
+Use an authenticated Modal profile in the intended workspace and environment. Build the bundle from the **same manifest you validated**. For an imported run, keep `work_dir`, `drive_id`, and `root_folder_id` from the import steps:
 
 ```bash
-scripts/generate_modal_rclone_bundle.py
-scripts/upload_modal_rclone_bundle.sh
+scripts/generate_modal_rclone_bundle.py \
+  --manifest "$work_dir/rclone.manifest.csv" \
+  --out "$work_dir/modal-rclone-bundle" \
+  --mount-path /creds/modal-rclone-bundle \
+  --shared-drive-id "$drive_id" \
+  --root-folder-id "$root_folder_id"
 ```
+
+For a fresh setup using the default manifest, `scripts/generate_modal_rclone_bundle.py` uses `.env` and writes `generated/modal-rclone-bundle`. In both cases the output directory must not already exist; rebuild in a new parent directory rather than replacing an old bundle. Keep the basename `modal-rclone-bundle` and the mount path `/creds/modal-rclone-bundle`: the adapter uses that path for the config and manifest.
+
+Choose a dedicated, access-restricted credentials volume, separate from the source volume. For an imported run:
+
+```bash
+export MODAL_CREDS_VOLUME_NAME="sdmig-imported-credentials"
+MODAL_RCLONE_BUNDLE_DIR="$work_dir/modal-rclone-bundle" \
+  scripts/upload_modal_rclone_bundle.sh
+```
+
+For the default local bundle path, run `scripts/upload_modal_rclone_bundle.sh` without the `MODAL_RCLONE_BUNDLE_DIR` override.
+
+The uploader does not overwrite remote files unless `MODAL_RCLONE_REPLACE=1`. Replacement does not remove files from an old bundle that are absent from the new one. Prefer a new volume when rotating key sets. Keep the same `MODAL_CREDS_VOLUME_NAME` for the adapter. A Modal smoke dry run checks bundle mounting and remote selection; the real synthetic smoke below checks write access without uploading source data.
+
+### Plan and test the upload
 
 Discover a small package plan first:
 
@@ -752,7 +738,7 @@ Clean only the exact smoke prefix after testing:
 ```bash
 MODAL_SOURCE_VOLUME_NAME="source-volume-name" \
   scripts/run_modal_volume_adapter.sh cleanup \
-  --dest-prefix _sdmig_smoke/<run-id> \
+  --dest-prefix "_sdmig_smoke/REPLACE_WITH_RUN_ID" \
   --no-dry-run
 ```
 
@@ -908,10 +894,10 @@ Read [operational learnings](docs/operational-learnings.md) before adapting the 
 
 ```text
 scripts/preflight.sh
-  Checks local tools and required env values.
+  Checks local tools, explicit project access, and required target configuration.
 
 scripts/bootstrap_gcp_service_accounts.sh
-  Enables APIs, creates service accounts, creates JSON keys, writes inventory.
+  Previews an explicit project or applies account/key provisioning and publishes a validated inventory.
 
 scripts/generate_workspace_group_artifacts.py
   Produces batch files and CSV/JSONL group-member artifacts.
@@ -920,16 +906,19 @@ scripts/create_google_group.sh
   Optionally creates GROUP_EMAIL through gcloud identity groups.
 
 scripts/add_service_accounts_to_group.sh
-  Adds service-account emails to GROUP_EMAIL through gcloud identity groups.
+  Previews or applies Workspace group membership from a bootstrap inventory or rclone manifest.
+
+scripts/compare_google_group_members.py
+  Compares expected service-account emails with a Google Groups members export without Google API calls.
 
 scripts/create_shared_drive.py
   Optionally creates or finds SHARED_DRIVE_NAME through the Drive API using gcloud auth.
 
 scripts/grant_shared_drive_access.py
-  Grants GROUP_EMAIL access to SHARED_DRIVE_ID with Drive API permissions.create.
+  Grants access only when the Shared Drive has no existing permission for the principal.
 
 scripts/generate_rclone_config.py
-  Generates one rclone remote per service-account key.
+  Generates one rclone remote per distinct identity from an inventory or --keys-dir.
 
 scripts/validate_rclone_remotes.sh
   Runs rclone lsf against each generated remote.
@@ -944,7 +933,7 @@ scripts/generate_modal_rclone_bundle.py
   Creates an ignored rclone/key bundle for Modal workers.
 
 scripts/upload_modal_rclone_bundle.sh
-  Uploads the ignored Modal rclone bundle into a private Modal Volume.
+  Uploads a private bundle without overwriting unless MODAL_RCLONE_REPLACE=1.
 
 scripts/run_modal_volume_adapter.sh
   Runs the Modal Volume source adapter.
@@ -988,61 +977,59 @@ These paths are ignored by git.
 
 ## Cleanup
 
-After migration and verification, you can remove local keys:
+After migration verification and before deleting local backups:
 
-```bash
-rm -rf secrets/service-accounts
-```
+1. Check which identities, keys, group memberships, and Modal volumes belong to this run. Don't delete a shared project or shared credential volume.
+2. Revoke the migration keys you no longer need in IAM and remove the group's Drive access if it was dedicated to this run. Removing the local JSON alone does not revoke the key.
+3. Remove the private copies from local storage and Modal, and remove any isolated `CLOUDSDK_CONFIG` directory. An isolated CLI session does not make JSON keys temporary: check their expiration in IAM and follow [Google's key lifecycle guidance](https://cloud.google.com/iam/docs/best-practices-for-managing-service-account-keys#key-expiry).
 
-If the project is disposable:
-
-```bash
-gcloud projects delete "$GOOGLE_CLOUD_PROJECT"
-```
-
-Deleting the project deletes its service accounts and invalidates their keys.
+If any key was exposed, revoke it promptly and verify that dependent workloads use a replacement.
 
 ## Troubleshooting
 
 ### `gcloud` token refresh fails
 
-Run:
+Reauthenticate the exact account used for the failing step. For the Workspace Drive API operator:
 
 ```bash
-gcloud auth login --enable-gdrive-access --force
-gcloud config set account you@example.com
+gcloud auth login "$workspace_operator" --no-activate --enable-gdrive-access --force
 ```
+
+Select that same account in the browser. For Cloud IAM, use the Cloud operator and omit `--enable-gdrive-access`.
 
 ### `PERMISSION_DENIED` enabling APIs
 
 Check:
 
 ```bash
-gcloud config get-value project
-gcloud projects describe "$GOOGLE_CLOUD_PROJECT"
+gcloud projects describe "$project_id" --account "$cloud_operator"
 ```
 
 You need permission to enable services in that project.
+
+### Group lookup says “permission denied” or “group not found”
+
+For a Workspace group, confirm the full group email and the signed-in operator's roster permission. For personal Google Groups, the Cloud Identity API is unsupported even if it is enabled and the Cloud login works. Neither error proves that accounts are missing; use the [offline roster comparison](#verify-group-membership-from-a-csv-export).
 
 ### Service account key creation says account does not exist
 
 Google IAM can lag immediately after account creation. Rerun:
 
 ```bash
-APPLY=1 scripts/bootstrap_gcp_service_accounts.sh
+CLOUDSDK_CORE_ACCOUNT="$cloud_operator" APPLY=1 scripts/bootstrap_gcp_service_accounts.sh
 ```
 
-The script retries and skips completed work.
+Resume with the same identity, project and key directory after IAM propagation. If key creation itself failed, check IAM for an already-issued key before attempting any replacement.
 
 ### Service account creation hits 429 quota
 
 Google can throttle service-account creation per minute. Rerun:
 
 ```bash
-APPLY=1 scripts/bootstrap_gcp_service_accounts.sh
+CLOUDSDK_CORE_ACCOUNT="$cloud_operator" APPLY=1 scripts/bootstrap_gcp_service_accounts.sh
 ```
 
-The script has retry handling for this.
+If it persists, check whether you've reached project capacity rather than a transient rate limit. Resume in a smaller `SA_COUNT` range only after confirming which accounts and keys already exist.
 
 ### rclone validates but upload fails
 
